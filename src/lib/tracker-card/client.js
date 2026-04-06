@@ -1066,6 +1066,13 @@ export function initTrackerCard(config) {
       });
     }
 
+    const hasAnyCurrentPage = sessions.some((session) => session?.currentPage !== null && session?.currentPage !== undefined);
+    const entryCurrentPage = Math.max(0, Number(entry?.currentPage) || 0);
+    const latestExplicitPages = Math.max(0, Number(sessions[sessions.length - 1]?.pagesRead) || 0);
+    const appearsLegacySnapshotSeries = !hasAnyCurrentPage
+      && entryCurrentPage > 0
+      && latestExplicitPages > 0
+      && Math.abs(latestExplicitPages - entryCurrentPage) < 0.01;
     let previousPage = null;
     return sessions.map((session) => {
       const explicitPagesRead = Math.max(0, Number(session?.pagesRead) || 0);
@@ -1079,11 +1086,17 @@ export function initTrackerCard(config) {
         derivedPagesRead = previousPage === null
           ? (explicitLooksAbsolute ? 0 : explicitPagesRead)
           : Math.max(0, currentPage - previousPage);
+      } else if (appearsLegacySnapshotSeries && explicitPagesRead > 0) {
+        derivedPagesRead = previousPage === null
+          ? explicitPagesRead
+          : Math.max(0, explicitPagesRead - previousPage);
       } else if (explicitPagesRead > 0) {
         derivedPagesRead = explicitPagesRead;
       }
       if (hasCurrentPage) {
         previousPage = currentPage;
+      } else if (appearsLegacySnapshotSeries && explicitPagesRead > 0) {
+        previousPage = explicitPagesRead;
       } else if (explicitPagesRead > 0) {
         previousPage = previousPage === null ? explicitPagesRead : (previousPage + explicitPagesRead);
       }

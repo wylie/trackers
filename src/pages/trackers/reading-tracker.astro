@@ -87,7 +87,7 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
               <div class="rd-insight-item" data-insight-id="goal-hits">
                 <span class="rd-insight-grip" aria-hidden="true" title="Drag to reorder">⋮⋮</span>
                 <div class="rd-card">
-                  <h3 class="rd-title">Goal Hits (30 Days)</h3>
+                  <h3 class="rd-title">Daily Goal Hit (30 Days)</h3>
                   <div id="rd-goal-hits"></div>
                 </div>
               </div>
@@ -156,7 +156,8 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     const yearlyGoalBooks = Math.max(0, Number(settings?.yearlyGoalBooks) || 0);
     const dailyGoalMinutes = Math.max(0, Number(settings?.dailyGoalMinutes) || 0);
     const dailyGoalPages = Math.max(0, Number(settings?.dailyGoalPages) || 0);
-    return { yearlyGoalBooks, dailyGoalMinutes, dailyGoalPages };
+    const dailyGoalMode = String(settings?.dailyGoalMode || "").trim().toLowerCase() === "and" ? "and" : "or";
+    return { yearlyGoalBooks, dailyGoalMinutes, dailyGoalPages, dailyGoalMode };
   }
 
   function saveReadingSettings(nextSettings) {
@@ -167,7 +168,8 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
       ...existingObject,
       yearlyGoalBooks: Math.max(0, Number(nextSettings?.yearlyGoalBooks) || 0),
       dailyGoalMinutes: Math.max(0, Number(nextSettings?.dailyGoalMinutes ?? existingObject.dailyGoalMinutes) || 0),
-      dailyGoalPages: Math.max(0, Number(nextSettings?.dailyGoalPages ?? existingObject.dailyGoalPages) || 0)
+      dailyGoalPages: Math.max(0, Number(nextSettings?.dailyGoalPages ?? existingObject.dailyGoalPages) || 0),
+      dailyGoalMode: String((nextSettings?.dailyGoalMode ?? existingObject.dailyGoalMode) || "").trim().toLowerCase() === "and" ? "and" : "or"
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
   }
@@ -258,6 +260,72 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     })).sort((a, b) => b.percent - a.percent);
   }
 
+  function getReadingSessionHistoryWithDerivedMetrics(entry) {
+    const fallbackDate = entry?.date || "";
+    const rawSessions = Array.isArray(entry?.readingSessionHistory) ? entry.readingSessionHistory : [];
+    const sessions = rawSessions.length
+      ? rawSessions
+      : (Math.max(0, Number(entry?.readingSessionMinutes) || 0) > 0
+        ? [{ minutes: Number(entry?.readingSessionMinutes) || 0, createdAt: entry?.updatedAt || fallbackDate }]
+        : []);
+    const normalized = sessions
+      .map((item) => ({
+        createdAt: normalizeTimestamp(item?.createdAt, fallbackDate),
+        minutes: Math.max(0, Number(item?.minutes) || 0),
+        pagesRead: Math.max(0, Number(item?.pagesRead) || 0),
+        currentPage: item?.currentPage === null || item?.currentPage === undefined || item?.currentPage === ""
+          ? null
+          : Math.max(0, Number(item?.currentPage) || 0),
+        leftMinutes: item?.leftMinutes === null || item?.leftMinutes === undefined || item?.leftMinutes === ""
+          ? null
+          : Math.max(0, Number(item?.leftMinutes) || 0)
+      }))
+      .filter((item) => item.createdAt > 0)
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    if (!normalized.length) return [];
+
+    if (entry?.isAudiobook) {
+      const totalAudioMinutes = Math.max(0, totalMinutes(entry?.totalHours, entry?.totalMinutes));
+      let previousLeftMinutes = null;
+      return normalized.map((session) => {
+        let derivedMinutes = session.minutes;
+        if (derivedMinutes <= 0 && session.leftMinutes !== null) {
+          if (previousLeftMinutes === null) {
+            derivedMinutes = totalAudioMinutes > 0
+              ? Math.max(0, totalAudioMinutes - session.leftMinutes)
+              : 0;
+          } else {
+            derivedMinutes = Math.max(0, previousLeftMinutes - session.leftMinutes);
+          }
+        }
+        if (session.leftMinutes !== null) previousLeftMinutes = session.leftMinutes;
+        return {
+          ...session,
+          derivedMinutes: Math.round(Math.max(0, derivedMinutes)),
+          derivedPagesRead: 0
+        };
+      });
+    }
+
+    let previousPage = 0;
+    return normalized.map((session) => {
+      const derivedPagesRead = session.pagesRead > 0
+        ? session.pagesRead
+        : (session.currentPage !== null ? Math.max(0, session.currentPage - previousPage) : 0);
+      if (session.currentPage !== null) {
+        previousPage = session.currentPage;
+      } else if (session.pagesRead > 0) {
+        previousPage += session.pagesRead;
+      }
+      return {
+        ...session,
+        derivedMinutes: Math.round(Math.max(0, session.minutes)),
+        derivedPagesRead: Math.round(Math.max(0, derivedPagesRead) * 10) / 10
+      };
+    });
+  }
+
   function aggregateLast14Days(entries) {
     const today = new Date();
     const start = new Date(today.getFullYear(), today.getMonth(), today.getDate());
@@ -271,6 +339,27 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     for (const entry of entries) {
       const totalPages = Math.max(0, Number(entry?.totalPages) || 0);
       const totalAudioMinutes = Math.max(0, totalMinutes(entry?.totalHours, entry?.totalMinutes));
+      const sessionHistory = getReadingSessionHistoryWithDerivedMetrics(entry);
+      if (sessionHistory.length) {
+        sessionHistory.forEach((item) => {
+          const ts = Number(item?.createdAt) || 0;
+          if (ts <= 0) return;
+          const when = new Date(ts);
+          if (Number.isNaN(when.getTime())) return;
+          const day = new Date(when.getFullYear(), when.getMonth(), when.getDate());
+          const idx = Math.floor((day.getTime() - start.getTime()) / msPerDay);
+          if (idx < 0 || idx >= series.length) return;
+          if (entry?.isAudiobook) {
+            const listenedMinutes = Math.max(0, Number(item?.derivedMinutes ?? item?.minutes) || 0);
+            series[idx].audioMinutes += listenedMinutes;
+          } else {
+            const pages = Math.max(0, Number(item?.derivedPagesRead ?? item?.pagesRead) || 0);
+            series[idx].pages += pages;
+          }
+        });
+        continue;
+      }
+
       const history = Array.isArray(entry?.readingActivityHistory) ? entry.readingActivityHistory : [];
       if (history.length) {
         history.forEach((item) => {
@@ -351,10 +440,27 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
 
     for (const entry of entries) {
       const fallbackDate = entry?.date || "";
+      const sessions = getReadingSessionHistoryWithDerivedMetrics(entry);
+      if (sessions.length) {
+        sessions.forEach((item) => {
+          const ts = Number(item?.createdAt) || 0;
+          if (ts <= 0) return;
+          const when = new Date(ts);
+          if (Number.isNaN(when.getTime())) return;
+          const day = new Date(when.getFullYear(), when.getMonth(), when.getDate());
+          const idx = Math.floor((day.getTime() - start.getTime()) / msPerDay);
+          if (idx < 0 || idx >= series.length) return;
+          const minutes = Math.max(0, Number(item?.derivedMinutes ?? item?.minutes) || 0);
+          const pages = Math.max(0, Number(item?.derivedPagesRead ?? item?.pagesRead) || 0);
+          series[idx].minutes += minutes;
+          series[idx].pages += pages;
+        });
+        continue;
+      }
+
       const totalPages = Math.max(0, Number(entry?.totalPages) || 0);
       const rawActivity = Array.isArray(entry?.readingActivityHistory) ? entry.readingActivityHistory : [];
       rawActivity.forEach((item) => {
-        if (entry?.isAudiobook) return;
         const ts = normalizeTimestamp(item?.createdAt, fallbackDate);
         if (ts <= 0) return;
         const when = new Date(ts);
@@ -364,27 +470,16 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
         if (idx < 0 || idx >= series.length) return;
         const deltaPercent = Math.max(0, Number(item?.deltaPercent) || 0);
         if (deltaPercent <= 0) return;
+        if (entry?.isAudiobook) {
+          const totalAudioMinutes = Math.max(0, totalMinutes(entry?.totalHours, entry?.totalMinutes));
+          const listenedMinutes = totalAudioMinutes > 0
+            ? (deltaPercent / 100) * totalAudioMinutes
+            : deltaPercent;
+          series[idx].minutes += Math.max(0, listenedMinutes);
+          return;
+        }
         const pages = totalPages > 0 ? ((deltaPercent / 100) * totalPages) : deltaPercent;
         series[idx].pages += Math.max(0, pages);
-      });
-
-      const rawSessions = Array.isArray(entry?.readingSessionHistory) ? entry.readingSessionHistory : [];
-      const sessions = rawSessions.length
-        ? rawSessions
-        : (Math.max(0, Number(entry?.readingSessionMinutes) || 0) > 0
-          ? [{ minutes: Number(entry?.readingSessionMinutes) || 0, createdAt: entry?.updatedAt || fallbackDate }]
-          : []);
-      sessions.forEach((item) => {
-        const minutes = Math.max(0, Number(item?.minutes) || 0);
-        if (minutes <= 0) return;
-        const ts = normalizeTimestamp(item?.createdAt, fallbackDate);
-        if (ts <= 0) return;
-        const when = new Date(ts);
-        if (Number.isNaN(when.getTime())) return;
-        const day = new Date(when.getFullYear(), when.getMonth(), when.getDate());
-        const idx = Math.floor((day.getTime() - start.getTime()) / msPerDay);
-        if (idx < 0 || idx >= series.length) return;
-        series[idx].minutes += minutes;
       });
     }
 
@@ -395,6 +490,8 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     if (!root) return;
     const goalPages = Math.max(0, Number(settings?.dailyGoalPages) || 0);
     const goalMinutes = Math.max(0, Number(settings?.dailyGoalMinutes) || 0);
+    const goalMode = String(settings?.dailyGoalMode || "").trim().toLowerCase() === "and" ? "and" : "or";
+    const useAndMode = goalMode === "and";
     const hasPageGoal = goalPages > 0;
     const hasMinuteGoal = goalMinutes > 0;
     if (!hasPageGoal && !hasMinuteGoal) {
@@ -402,14 +499,20 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
       return;
     }
     const series = aggregateLast30GoalSeries(entries);
-    const hits = series.filter((day) => (
-      (hasPageGoal && day.pages >= goalPages) || (hasMinuteGoal && day.minutes >= goalMinutes)
-    )).length;
+    const isGoalHit = (day) => {
+      const hitByPages = hasPageGoal && day.pages >= goalPages;
+      const hitByMinutes = hasMinuteGoal && day.minutes >= goalMinutes;
+      if (hasPageGoal && hasMinuteGoal) {
+        return useAndMode ? (hitByPages && hitByMinutes) : (hitByPages || hitByMinutes);
+      }
+      return hitByPages || hitByMinutes;
+    };
+    const hits = series.filter((day) => isGoalHit(day)).length;
     const todayKey = new Date().toDateString();
     const dots = series.map((day) => {
       const hitByPages = hasPageGoal && day.pages >= goalPages;
       const hitByMinutes = hasMinuteGoal && day.minutes >= goalMinutes;
-      const hit = hitByPages || hitByMinutes;
+      const hit = isGoalHit(day);
       const label = day.day.toLocaleDateString(undefined, { month: "numeric", day: "numeric" });
       const pageLabel = `${(Math.round(day.pages * 10) / 10).toFixed(1).replace(/\.0$/, "")} pages`;
       const minuteLabel = `${Math.round(day.minutes)} min`;
@@ -422,8 +525,9 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     const goalParts = [];
     if (hasPageGoal) goalParts.push(`${goalPages} pages`);
     if (hasMinuteGoal) goalParts.push(`${goalMinutes} min`);
+    const connector = useAndMode ? " and " : " or ";
     root.innerHTML = `
-      <p class="rd-note rd-note-tight">${hits}/30 days hit your daily goal (${goalParts.join(" or ")}).</p>
+      <p class="rd-note rd-note-tight">${hits}/30 days hit your daily goal (${goalParts.join(connector)} • ${useAndMode ? "AND" : "OR"} mode).</p>
       <div class="rd-hit-grid" role="img" aria-label="${hits} out of 30 days met goal">${dots}</div>
     `;
   }
@@ -846,7 +950,7 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     margin-top: 0.45rem;
     padding: 0.15rem 0.2rem 0.2rem;
   }
-  .rd-hit-dot { width: 9px; height: 9px; border-radius: 50%; background: #cbd5e1; border: 1px solid #cbd5e1; }
+  .rd-hit-dot { width: 9px; height: 9px; border-radius: 50%; background: transparent; border: 1px solid #cbd5e1; }
   .rd-hit-dot--hit { background: #16a34a; border-color: #16a34a; }
   .rd-hit-dot--today { box-shadow: 0 0 0 1px #0f172a; }
   .rd-empty { margin: 0; font-size: 0.76rem; color: #64748b; }

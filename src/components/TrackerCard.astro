@@ -246,6 +246,19 @@ const trackerCardConfig = {
               class="border border-gray-300 rounded-md px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-200"
             />
           </div>
+          <div class="sm:col-span-2 flex flex-col gap-1">
+            <label for="tracker-reading-goal-mode" class="text-sm text-gray-700">Goal logic</label>
+            <div class="relative">
+              <select
+                id="tracker-reading-goal-mode"
+                class="tracker-select border border-gray-300 rounded-md px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-200 w-full"
+              >
+                <option value="or">OR (either pages or minutes)</option>
+                <option value="and">AND (both pages and minutes)</option>
+              </select>
+              <span class="tracker-select-icon material-symbols-outlined" aria-hidden="true">expand_more</span>
+            </div>
+          </div>
           <div class="sm:col-span-2">
           <button
             id="tracker-save-reading-goal"

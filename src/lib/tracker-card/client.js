@@ -71,6 +71,7 @@ export function initTrackerCard(config) {
   const waterGoalEditor = document.getElementById("tracker-water-goal-editor");
   const readingGoalMinutesInput = document.getElementById("tracker-reading-goal-minutes");
   const readingGoalPagesInput = document.getElementById("tracker-reading-goal-pages");
+  const readingGoalModeInput = document.getElementById("tracker-reading-goal-mode");
   const readingGoalMinutesField = document.getElementById("tracker-reading-goal-minutes-field");
   const readingGoalPagesField = document.getElementById("tracker-reading-goal-pages-field");
   const readingGoalSaveButton = document.getElementById("tracker-save-reading-goal");
@@ -620,6 +621,10 @@ export function initTrackerCard(config) {
     readingGoalEditor.classList.toggle("hidden", collapsed);
   }
 
+  function normalizeReadingGoalMode(value) {
+    return String(value || "").trim().toLowerCase() === "and" ? "and" : "or";
+  }
+
   function closeDeleteModal(confirmed) {
     if (deleteModal) deleteModal.classList.add("hidden");
     if (typeof resolveDeletePrompt === "function") {
@@ -985,13 +990,14 @@ export function initTrackerCard(config) {
     return resolveReadingGoalSettings({ allEntries, readingSettingsKey });
   }
 
-  function saveReadingGoalSettings({ dailyGoalMinutes, dailyGoalPages }) {
+  function saveReadingGoalSettings({ dailyGoalMinutes, dailyGoalPages, dailyGoalMode }) {
     const allEntries = getAllEntries();
     persistReadingGoalSettings({
       allEntries,
       readingSettingsKey,
       dailyGoalMinutes,
-      dailyGoalPages
+      dailyGoalPages,
+      dailyGoalMode: normalizeReadingGoalMode(dailyGoalMode)
     });
   }
 
@@ -1017,6 +1023,70 @@ export function initTrackerCard(config) {
       const hydrationOz = Math.max(0, Number(entry?.hydrationOunces) || (drinkOz * (Number(entry?.waterHydrationImpact) || 1)));
       return sum + hydrationOz;
     }, 0);
+  }
+
+  function getReadingSessionsWithDerivedMetrics(entry) {
+    const sessions = getReadingSessionHistory(entry)
+      .map((session) => ({
+        ...session,
+        createdAt: normalizeNoteTimestamp(session?.createdAt, entry?.date || ""),
+        minutes: Math.max(0, Number(session?.minutes) || 0),
+        pagesRead: Math.max(0, Number(session?.pagesRead) || 0),
+        currentPage: session?.currentPage === null || session?.currentPage === undefined
+          ? null
+          : Math.max(0, Number(session?.currentPage) || 0),
+        leftMinutes: session?.leftMinutes === null || session?.leftMinutes === undefined
+          ? null
+          : Math.max(0, Number(session?.leftMinutes) || 0)
+      }))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (!sessions.length) return [];
+
+    if (entry?.isAudiobook) {
+      const totalAudioMinutes = totalMinutesFromParts(entry?.totalHours, entry?.totalMinutes);
+      let previousLeftMinutes = null;
+      return sessions.map((session) => {
+        const explicitMinutes = Math.max(0, Number(session?.minutes) || 0);
+        const hasLeft = session?.leftMinutes !== null && session?.leftMinutes !== undefined;
+        const currentLeftMinutes = hasLeft ? Math.max(0, Number(session?.leftMinutes) || 0) : null;
+        let derivedMinutes = explicitMinutes;
+        if (derivedMinutes <= 0 && hasLeft) {
+          if (previousLeftMinutes === null) {
+            derivedMinutes = totalAudioMinutes > 0
+              ? Math.max(0, totalAudioMinutes - currentLeftMinutes)
+              : 0;
+          } else {
+            derivedMinutes = Math.max(0, previousLeftMinutes - currentLeftMinutes);
+          }
+        }
+        if (hasLeft) previousLeftMinutes = currentLeftMinutes;
+        return {
+          ...session,
+          derivedMinutes: Math.round(Math.max(0, derivedMinutes)),
+          derivedPagesRead: 0
+        };
+      });
+    }
+
+    let previousPage = 0;
+    return sessions.map((session) => {
+      const explicitPagesRead = Math.max(0, Number(session?.pagesRead) || 0);
+      const hasCurrentPage = session?.currentPage !== null && session?.currentPage !== undefined;
+      const currentPage = hasCurrentPage ? Math.max(0, Number(session?.currentPage) || 0) : null;
+      const derivedPagesRead = explicitPagesRead > 0
+        ? explicitPagesRead
+        : (hasCurrentPage ? Math.max(0, currentPage - previousPage) : 0);
+      if (hasCurrentPage) {
+        previousPage = currentPage;
+      } else if (explicitPagesRead > 0) {
+        previousPage += explicitPagesRead;
+      }
+      return {
+        ...session,
+        derivedMinutes: Math.round(Math.max(0, Number(session?.minutes) || 0)),
+        derivedPagesRead: Math.round(Math.max(0, derivedPagesRead) * 10) / 10
+      };
+    });
   }
 
   function getReadingSessionHistory(entry) {
@@ -1085,13 +1155,13 @@ export function initTrackerCard(config) {
     const mm = targetDate.getMonth();
     const dd = targetDate.getDate();
     return entries.reduce((sum, entry) => {
-      const history = getReadingSessionHistory(entry);
+      const history = getReadingSessionsWithDerivedMetrics(entry);
       if (!history.length) return sum;
       return sum + history.reduce((entrySum, item) => {
         const when = new Date(item.createdAt);
         if (!Number.isFinite(when.getTime())) return entrySum;
         if (when.getFullYear() !== yyyy || when.getMonth() !== mm || when.getDate() !== dd) return entrySum;
-        return entrySum + Math.max(0, Number(item?.minutes) || 0);
+        return entrySum + Math.max(0, Number(item?.derivedMinutes ?? item?.minutes) || 0);
       }, 0);
     }, 0);
   }
@@ -1155,9 +1225,27 @@ export function initTrackerCard(config) {
       const usedIdx = openMetricIndexes.indexOf(bestIdx);
       if (usedIdx >= 0) openMetricIndexes.splice(usedIdx, 1);
     });
-    const sorted = [...sessions].sort((a, b) => b.createdAt - a.createdAt);
+    const derivedBySessionKey = new Map();
+    getReadingSessionsWithDerivedMetrics({ ...entry, readingSessionHistory: sessions }).forEach((session) => {
+      const key = `${session.createdAt}|${session.currentPage === null ? "null" : session.currentPage}|${session.leftMinutes === null ? "null" : session.leftMinutes}`;
+      const list = derivedBySessionKey.get(key) || [];
+      list.push(session);
+      derivedBySessionKey.set(key, list);
+    });
+    const withDerived = sessions.map((session) => {
+      const key = `${session.createdAt}|${session.currentPage === null ? "null" : session.currentPage}|${session.leftMinutes === null ? "null" : session.leftMinutes}`;
+      const matches = derivedBySessionKey.get(key) || [];
+      const match = matches.shift();
+      if (!match) return { ...session, derivedMinutes: session.minutes, derivedPagesRead: session.pagesRead };
+      return {
+        ...session,
+        derivedMinutes: Math.max(0, Number(match?.derivedMinutes ?? session.minutes) || 0),
+        derivedPagesRead: Math.round(Math.max(0, Number(match?.derivedPagesRead ?? session.pagesRead) || 0) * 10) / 10
+      };
+    });
+    const sorted = [...withDerived].sort((a, b) => b.createdAt - a.createdAt);
     return {
-      hydratedSessions: sessions,
+      hydratedSessions: withDerived,
       visibleSessions: sorted.slice(0, 5)
     };
   }
@@ -1292,28 +1380,24 @@ export function initTrackerCard(config) {
     return sessions;
   }
 
-  function formatReadingSessionMetric(session) {
+  function formatReadingSessionMetric(session, isAudiobookSession = false) {
     const leftMinutes = session?.leftMinutes === null || session?.leftMinutes === undefined
       ? null
       : Math.max(0, Number(session?.leftMinutes) || 0);
-    const currentPage = session?.currentPage === null || session?.currentPage === undefined
-      ? null
-      : Math.max(0, Number(session?.currentPage) || 0);
-    if (leftMinutes !== null) {
+    const derivedMinutes = Math.max(0, Number(session?.derivedMinutes ?? session?.minutes) || 0);
+    const derivedPagesRead = Math.round(Math.max(0, Number(session?.derivedPagesRead ?? session?.pagesRead) || 0) * 10) / 10;
+    if (isAudiobookSession && derivedMinutes > 0) {
+      return `Minutes listened: ${Math.round(derivedMinutes)} min`;
+    }
+    if (isAudiobookSession && leftMinutes !== null) {
       return `Time left: ${formatDurationLabel(Math.floor(leftMinutes / 60), leftMinutes % 60)}`;
     }
-    if (currentPage !== null) {
-      const pageLabel = currentPage.toFixed(1).replace(/\.0$/, "");
-      return `Current page: ${pageLabel}`;
-    }
-    const minutes = Math.max(0, Number(session?.minutes) || 0);
-    const pagesRead = Math.max(0, Number(session?.pagesRead) || 0);
-    if (minutes > 0) {
-      return `Minutes listened: ${Math.round(minutes)} min`;
-    }
-    if (pagesRead > 0) {
-      const pagesLabel = pagesRead.toFixed(1).replace(/\.0$/, "");
+    if (!isAudiobookSession && derivedPagesRead > 0) {
+      const pagesLabel = derivedPagesRead.toFixed(1).replace(/\.0$/, "");
       return `Pages read: ${pagesLabel} pages`;
+    }
+    if (derivedMinutes > 0) {
+      return `Minutes listened: ${Math.round(derivedMinutes)} min`;
     }
     return "Session logged";
   }
@@ -1332,7 +1416,7 @@ export function initTrackerCard(config) {
     }
     const rows = sessions.map((session) => {
       const noteText = String(session?.note || "").trim();
-      const metricLabel = formatReadingSessionMetric(session);
+      const metricLabel = formatReadingSessionMetric(session, Boolean(entry?.isAudiobook));
       const actionButtons = `
         <div class="flex items-center gap-1">
           <button class="p-1 rounded text-gray-700 hover:bg-gray-100 inline-flex items-center justify-center" aria-label="Edit reading session" data-action="edit-reading-session" data-idx="${entryIdx}" data-session-idx="${session.sourceIdx}"><span class="material-symbols-outlined leading-none" style="font-size:15px;font-variation-settings:'opsz' 20;" aria-hidden="true">edit</span></button>
@@ -1354,17 +1438,13 @@ export function initTrackerCard(config) {
     const dd = targetDate.getDate();
     return entries.reduce((sum, entry) => {
       if (entry?.isAudiobook) return sum;
-      const totalPages = Math.max(0, Number(entry?.totalPages) || 0);
-      const rawHistory = Array.isArray(entry?.readingActivityHistory) ? entry.readingActivityHistory : [];
-      if (!rawHistory.length) return sum;
-      const entryPages = rawHistory.reduce((entrySum, item) => {
-        const when = new Date(normalizeNoteTimestamp(item?.createdAt, entry?.date || ""));
+      const sessions = getReadingSessionsWithDerivedMetrics(entry);
+      if (!sessions.length) return sum;
+      const entryPages = sessions.reduce((entrySum, item) => {
+        const when = new Date(item.createdAt);
         if (!Number.isFinite(when.getTime())) return entrySum;
         if (when.getFullYear() !== yyyy || when.getMonth() !== mm || when.getDate() !== dd) return entrySum;
-        const deltaPercent = Math.max(0, Number(item?.deltaPercent) || 0);
-        if (deltaPercent <= 0) return entrySum;
-        const deltaPages = totalPages > 0 ? ((deltaPercent / 100) * totalPages) : deltaPercent;
-        return entrySum + Math.max(0, deltaPages);
+        return entrySum + Math.max(0, Number(item?.derivedPagesRead ?? item?.pagesRead) || 0);
       }, 0);
       return sum + entryPages;
     }, 0);
@@ -1395,6 +1475,8 @@ export function initTrackerCard(config) {
     const currentDate = entryDateInput?.value || getTodayDateInputValue();
     const goalMinutes = Math.max(0, Number(readingGoalMinutesInput?.value || 0));
     const goalPages = Math.max(0, Number(readingGoalPagesInput?.value || 0));
+    const goalMode = normalizeReadingGoalMode(readingGoalModeInput?.value);
+    const modeLabel = goalMode === "and" ? "AND" : "OR";
     const todayTotalMinutes = getReadingDayTotalMinutes(getEntries(), currentDate);
     const todayPages = Math.round(getReadingDayTotalPages(getEntries(), currentDate) * 10) / 10;
     const todayPagesLabel = todayPages.toFixed(1).replace(/\.0$/, "");
@@ -1404,7 +1486,7 @@ export function initTrackerCard(config) {
     const pageSegment = goalPages > 0
       ? `${todayPagesLabel}/${goalPages} pages (${Math.min(999, Math.round((todayPages / goalPages) * 100))}%)`
       : `${todayPagesLabel} pages`;
-    const summaryText = `Reading today: ${minuteSegment} • ${pageSegment}`;
+    const summaryText = `Reading today: ${minuteSegment} • ${pageSegment} (${modeLabel})`;
     readingGoalSummary.textContent = summaryText;
     if (readingGoalCompactText) readingGoalCompactText.textContent = summaryText;
   }
@@ -2675,13 +2757,15 @@ export function initTrackerCard(config) {
   }
 
   if (isReadingTracker) {
-    const { dailyGoalMinutes, dailyGoalPages } = getReadingGoalSettings();
+    const { dailyGoalMinutes, dailyGoalPages, dailyGoalMode } = getReadingGoalSettings();
     if (readingGoalMinutesInput) readingGoalMinutesInput.value = String(dailyGoalMinutes);
     if (readingGoalPagesInput) readingGoalPagesInput.value = String(dailyGoalPages);
+    if (readingGoalModeInput) readingGoalModeInput.value = normalizeReadingGoalMode(dailyGoalMode);
     updateReadingGoalSummary();
     setReadingGoalCollapsed(hasPersistedReadingGoalSettings());
     readingGoalMinutesInput?.addEventListener("change", updateReadingGoalSummary);
     readingGoalPagesInput?.addEventListener("change", updateReadingGoalSummary);
+    readingGoalModeInput?.addEventListener("change", updateReadingGoalSummary);
     readingGoalEditButton?.addEventListener("click", function() {
       setReadingGoalCollapsed(false);
       readingGoalMinutesInput?.focus();
@@ -2689,12 +2773,14 @@ export function initTrackerCard(config) {
     readingGoalSaveButton?.addEventListener("click", function() {
       const nextGoalMinutes = Math.max(0, getIntValue(readingGoalMinutesInput, 0));
       const nextGoalPages = Math.max(0, getIntValue(readingGoalPagesInput, 0));
+      const nextGoalMode = normalizeReadingGoalMode(readingGoalModeInput?.value);
       saveReadingGoalSettings({
         dailyGoalMinutes: nextGoalMinutes,
-        dailyGoalPages: nextGoalPages
+        dailyGoalPages: nextGoalPages,
+        dailyGoalMode: nextGoalMode
       });
       updateReadingGoalSummary();
-      showReadingGoalMessage(`Saved goals: ${nextGoalMinutes} min/day, ${nextGoalPages} pages/day`);
+      showReadingGoalMessage(`Saved goals: ${nextGoalMinutes} min/day, ${nextGoalPages} pages/day (${nextGoalMode.toUpperCase()})`);
       setReadingGoalCollapsed(nextGoalMinutes > 0 || nextGoalPages > 0);
       renderEntries(false);
     });

@@ -1043,7 +1043,6 @@ export function initTrackerCard(config) {
     if (!sessions.length) return [];
 
     if (entry?.isAudiobook) {
-      const totalAudioMinutes = totalMinutesFromParts(entry?.totalHours, entry?.totalMinutes);
       let previousLeftMinutes = null;
       return sessions.map((session) => {
         const explicitMinutes = Math.max(0, Number(session?.minutes) || 0);
@@ -1051,12 +1050,11 @@ export function initTrackerCard(config) {
         const currentLeftMinutes = hasLeft ? Math.max(0, Number(session?.leftMinutes) || 0) : null;
         let derivedMinutes = explicitMinutes;
         if (derivedMinutes <= 0 && hasLeft) {
-          if (previousLeftMinutes === null) {
-            derivedMinutes = totalAudioMinutes > 0
-              ? Math.max(0, totalAudioMinutes - currentLeftMinutes)
-              : 0;
-          } else {
+          if (previousLeftMinutes !== null) {
             derivedMinutes = Math.max(0, previousLeftMinutes - currentLeftMinutes);
+          } else {
+            // First known session is treated as baseline, not "everything listened so far".
+            derivedMinutes = 0;
           }
         }
         if (hasLeft) previousLeftMinutes = currentLeftMinutes;
@@ -1068,18 +1066,23 @@ export function initTrackerCard(config) {
       });
     }
 
-    let previousPage = 0;
+    let previousPage = null;
     return sessions.map((session) => {
       const explicitPagesRead = Math.max(0, Number(session?.pagesRead) || 0);
       const hasCurrentPage = session?.currentPage !== null && session?.currentPage !== undefined;
       const currentPage = hasCurrentPage ? Math.max(0, Number(session?.currentPage) || 0) : null;
-      const derivedPagesRead = explicitPagesRead > 0
-        ? explicitPagesRead
-        : (hasCurrentPage ? Math.max(0, currentPage - previousPage) : 0);
+      let derivedPagesRead = 0;
+      if (hasCurrentPage) {
+        derivedPagesRead = previousPage === null
+          ? explicitPagesRead
+          : Math.max(0, currentPage - previousPage);
+      } else if (explicitPagesRead > 0) {
+        derivedPagesRead = explicitPagesRead;
+      }
       if (hasCurrentPage) {
         previousPage = currentPage;
       } else if (explicitPagesRead > 0) {
-        previousPage += explicitPagesRead;
+        previousPage = previousPage === null ? explicitPagesRead : (previousPage + explicitPagesRead);
       }
       return {
         ...session,

@@ -309,10 +309,13 @@ const relatedCalculators = getRelatedCalculators("reading-tracker");
     let previousPage = null;
     return normalized.map((session) => {
       const explicitPagesRead = Math.max(0, Number(session?.pagesRead) || 0);
+      const explicitLooksAbsolute = session.currentPage !== null
+        && explicitPagesRead > 0
+        && Math.abs(explicitPagesRead - session.currentPage) < 0.01;
       let derivedPagesRead = 0;
       if (session.currentPage !== null) {
         derivedPagesRead = previousPage === null
-          ? explicitPagesRead
+          ? (explicitLooksAbsolute ? 0 : explicitPagesRead)
           : Math.max(0, session.currentPage - previousPage);
       } else if (explicitPagesRead > 0) {
         derivedPagesRead = explicitPagesRead;

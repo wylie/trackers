@@ -1071,10 +1071,13 @@ export function initTrackerCard(config) {
       const explicitPagesRead = Math.max(0, Number(session?.pagesRead) || 0);
       const hasCurrentPage = session?.currentPage !== null && session?.currentPage !== undefined;
       const currentPage = hasCurrentPage ? Math.max(0, Number(session?.currentPage) || 0) : null;
+      const explicitLooksAbsolute = hasCurrentPage
+        && explicitPagesRead > 0
+        && Math.abs(explicitPagesRead - currentPage) < 0.01;
       let derivedPagesRead = 0;
       if (hasCurrentPage) {
         derivedPagesRead = previousPage === null
-          ? explicitPagesRead
+          ? (explicitLooksAbsolute ? 0 : explicitPagesRead)
           : Math.max(0, currentPage - previousPage);
       } else if (explicitPagesRead > 0) {
         derivedPagesRead = explicitPagesRead;
